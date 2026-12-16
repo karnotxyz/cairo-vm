@@ -89,7 +89,12 @@ impl HashBuiltinRunner {
             }
             self.verified_addresses.borrow_mut()[address.offset] = true;
             //Compute pedersen Hash
-            let result = starknet_types_core::hash::Pedersen::hash(num_b, num_a);
+            thread_local! {
+                static HASHES: RefCell<std::collections::HashMap<[crate::Felt252;2], crate::Felt252>> = Default::default();
+            }
+            let result = super::cached_builtin(&HASHES, [*num_b, *num_a], || {
+                starknet_types_core::hash::Pedersen::hash(num_b, num_a)
+            });
             return Ok(Some(MaybeRelocatable::from(result)));
         }
         Ok(None)

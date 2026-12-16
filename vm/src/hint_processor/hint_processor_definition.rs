@@ -18,7 +18,17 @@ use crate::Felt252;
 #[cfg(feature = "test_utils")]
 use arbitrary::Arbitrary;
 
+/// Immutable processor-specific hints in program order, local to one thread.
+pub type CompiledHints = std::rc::Rc<Vec<Box<dyn Any>>>;
+
 pub trait HintProcessorLogic {
+    /// Opt in only if compiling the entire hint table is pure and the
+    /// result is bound to this exact program and processor context.
+    /// Dynamically extended hints always take the normal compilation path.
+    fn compiled_hints(&self, _program: &crate::types::program::Program) -> Option<CompiledHints> {
+        None
+    }
+
     // Executes the hint which's data is provided by a dynamic structure previously created by compile_hint
     // Note: if the `extensive_hints` feature is activated the method used by the vm to execute hints is `execute_hint_extensive`, which's default implementation calls this method.
     fn execute_hint(

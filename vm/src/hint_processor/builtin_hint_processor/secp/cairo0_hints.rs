@@ -318,7 +318,7 @@ pub fn generate_nibbles(
     // Generate nibbles
     let mut nibbles: Vec<Felt252> = (0..256)
         .step_by(4)
-        .map(|i| ((&num >> i) & BigUint::from(0xfu8)))
+        .map(|i| (&num >> i) & BigUint::from(0xfu8))
         .map(|s: BigUint| s.into())
         .collect();
 

@@ -31,6 +31,34 @@ use crate::vm::vm_memory::memory_segments::MemorySegmentManager;
 mod bitwise;
 mod ec_op;
 mod hash;
+
+/// One bounded table per worker and builtin. The full input tuple is
+/// compared before any result is reused. VM memory and deductions stay local.
+fn cached_builtin<const N: usize, V: Copy>(
+    table: &'static std::thread::LocalKey<
+        std::cell::RefCell<std::collections::HashMap<[crate::Felt252; N], V>>,
+    >,
+    input: [crate::Felt252; N],
+    compute: impl FnOnce() -> V,
+) -> V {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var("MADARA_PM_VM_HASHES").as_deref() == Ok("1")) {
+        return compute();
+    }
+    table.with(|table| {
+        if let Some(value) = table.borrow().get(&input).copied() {
+            return value;
+        }
+        let value = compute();
+        let mut table = table.borrow_mut();
+        if table.len() >= 32768 {
+            table.clear();
+        }
+        table.insert(input, value);
+        value
+    })
+}
+
 mod keccak;
 mod modulo;
 mod output;

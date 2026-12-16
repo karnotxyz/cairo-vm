@@ -236,6 +236,7 @@ impl VirtualMachine {
         Ok(())
     }
 
+    #[inline]
     fn update_registers(
         &mut self,
         instruction: &Instruction,
@@ -375,6 +376,7 @@ impl VirtualMachine {
         Ok(dst)
     }
 
+    #[inline]
     fn opcode_assertions(
         &self,
         instruction: &Instruction,
@@ -409,6 +411,7 @@ impl VirtualMachine {
         }
     }
 
+    #[inline]
     fn insert_deduced_operands(
         &mut self,
         deduced_operands: DeducedOperands,
@@ -437,6 +440,7 @@ impl VirtualMachine {
         Ok(())
     }
 
+    #[inline]
     fn run_instruction(&mut self, instruction: &Instruction) -> Result<(), VirtualMachineError> {
         let (operands, operands_addresses, deduced_operands) =
             self.compute_operands(instruction)?;
@@ -611,6 +615,7 @@ impl VirtualMachine {
         Ok(())
     }
 
+    #[inline]
     pub fn step_instruction(&mut self) -> Result<(), VirtualMachineError> {
         if self.run_context.pc.segment_index == 0 {
             // Run instructions from program segment, using instruction cache
@@ -620,22 +625,29 @@ impl VirtualMachine {
                 return Err(MemoryError::UnknownMemoryCell(Box::new((0, pc).into())))?;
             }
 
-            let mut inst_cache = core::mem::take(&mut self.instruction_cache);
-            inst_cache.resize((pc + 1).max(inst_cache.len()), None);
-
-            let instruction = inst_cache.get_mut(pc).unwrap();
-            if instruction.is_none() {
-                *instruction = Some(self.decode_current_instruction()?);
-            }
-            let instruction = instruction.as_ref().unwrap();
-
+            // Copy only the decoded instruction. The cache stays with the VM
+            // during a step. Preserve the original cold cache on failure.
+            let instruction = match self.instruction_cache.get(pc).copied().flatten() {
+                Some(decoded) => decoded,
+                None => {
+                    let decoded = self.decode_current_instruction().inspect_err(|_| {
+                        self.instruction_cache.clear();
+                    })?;
+                    if pc >= self.instruction_cache.len() {
+                        self.instruction_cache.resize(pc + 1, None);
+                    }
+                    self.instruction_cache[pc] = Some(decoded);
+                    decoded
+                }
+            };
             if !self.skip_instruction_execution {
-                self.run_instruction(instruction)?;
+                self.run_instruction(&instruction).inspect_err(|_| {
+                    self.instruction_cache.clear();
+                })?;
             } else {
                 self.run_context.pc += instruction.size();
                 self.skip_instruction_execution = false;
             }
-            self.instruction_cache = inst_cache;
         } else {
             // Run instructions from programs loaded in other segments, without instruction cache
             let instruction = self.decode_current_instruction()?;
@@ -725,21 +737,22 @@ impl VirtualMachine {
 
     /// Compute operands and result, trying to deduce them if normal memory access returns a None
     /// value.
+    #[inline]
     pub fn compute_operands(
         &self,
         instruction: &Instruction,
     ) -> Result<(Operands, OperandsAddresses, DeducedOperands), VirtualMachineError> {
         //Get operands from memory
         let dst_addr = self.run_context.compute_dst_addr(instruction)?;
-        let dst_op = self.segments.memory.get(&dst_addr).map(Cow::into_owned);
+        let dst_op = self.segments.memory.operand(dst_addr);
 
         let op0_addr = self.run_context.compute_op0_addr(instruction)?;
-        let op0_op = self.segments.memory.get(&op0_addr).map(Cow::into_owned);
+        let op0_op = self.segments.memory.operand(op0_addr);
 
         let op1_addr = self
             .run_context
             .compute_op1_addr(instruction, op0_op.as_ref())?;
-        let op1_op = self.segments.memory.get(&op1_addr).map(Cow::into_owned);
+        let op1_op = self.segments.memory.operand(op1_addr);
 
         let mut res: Option<MaybeRelocatable> = None;
 

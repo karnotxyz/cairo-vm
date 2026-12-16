@@ -86,8 +86,15 @@ impl PoseidonBuiltinRunner {
             input_felts.push(val)
         }
         // n_input_cells is fixed to 3, so this try_into will never fail
-        let mut poseidon_state: [Felt252; 3] = input_felts.try_into().unwrap();
-        Poseidon::hades_permutation(&mut poseidon_state);
+        let input: [Felt252; 3] = input_felts.try_into().unwrap();
+        thread_local! {
+            static HASHES: RefCell<HashMap<[Felt252;3],[Felt252;3]>> = Default::default();
+        }
+        let poseidon_state = super::cached_builtin(&HASHES, input, || {
+            let mut state = input;
+            Poseidon::hades_permutation(&mut state);
+            state
+        });
         for (i, elem) in poseidon_state.iter().enumerate() {
             self.cache
                 .borrow_mut()

@@ -265,11 +265,23 @@ impl Memory {
         Relocatable: TryFrom<&'a K>,
     {
         let relocatable: Relocatable = key.try_into().ok()?;
+        self.operand(relocatable).map(Cow::Owned)
+    }
+
+    /// Most operands already contain a final value. Only a reference to
+    /// temporary memory needs to go through the relocation rules.
+    #[inline]
+    pub(crate) fn operand(&self, addr: Relocatable) -> Option<MaybeRelocatable> {
         let value = self
-            .get_segment_cells(relocatable.segment_index)?
-            .get(relocatable.offset)?
+            .get_segment_cells(addr.segment_index)?
+            .get(addr.offset)?
             .get_value()?;
-        Some(Cow::Owned(self.relocate_value(&value).ok()?.into_owned()))
+        match &value {
+            MaybeRelocatable::RelocatableValue(pointer) if pointer.segment_index < 0 => {
+                Some(self.relocate_value(&value).ok()?.into_owned())
+            }
+            _ => Some(value),
+        }
     }
 
     // Version of Memory.relocate_value() that doesn't require a self reference

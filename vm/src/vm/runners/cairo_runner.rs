@@ -690,7 +690,16 @@ impl CairoRunner {
     ) -> Result<(), VirtualMachineError> {
         let references = &self.program.shared_program_data.reference_manager;
         #[cfg(not(feature = "extensive_hints"))]
-        let hint_data = self.get_hint_data(references, hint_processor)?;
+        let cached = hint_processor.compiled_hints(&self.program);
+        #[cfg(not(feature = "extensive_hints"))]
+        let owned;
+        #[cfg(not(feature = "extensive_hints"))]
+        let hint_data = if let Some(ref hints) = cached {
+            hints.as_slice()
+        } else {
+            owned = self.get_hint_data(references, hint_processor)?;
+            owned.as_slice()
+        };
         #[cfg(feature = "extensive_hints")]
         let mut hint_data = self.get_hint_data(references, hint_processor)?;
         #[cfg(feature = "extensive_hints")]
