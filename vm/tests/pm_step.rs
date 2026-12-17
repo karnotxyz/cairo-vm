@@ -255,3 +255,34 @@ fn compiled_hints_have_run_local_extensions_and_consume_steps() {
         assert_eq!(runner.vm.get_current_step(), 2);
     }
 }
+
+#[test]
+fn sparse_program_stack_writes_require_inputs_and_check_existing_values() {
+    let mut vm = VirtualMachine::new(true, false);
+    let pc = vm.add_memory_segment();
+    let base = vm.add_memory_segment();
+    vm.set_fp(2);
+    vm.set_ap(2);
+    let op = Felt252::from(0x480680017fff8000u64);
+    for (i, offset) in [65535usize, 64, 65535, 63 + 128].into_iter().enumerate() {
+        let location = (pc + offset).unwrap();
+        vm.load_data(location, &[op.into(), Felt252::from(9).into()])
+            .unwrap();
+        vm.set_pc(location);
+        if i == 0 {
+            assert!(vm.step_instruction().is_err());
+            assert_eq!(vm.get_current_step(), 0);
+            vm.insert_value((base + 1usize).unwrap(), Felt252::ZERO)
+                .unwrap();
+        }
+        let dst = vm.get_ap();
+        if i == 1 {
+            vm.insert_value(dst, Felt252::from(9)).unwrap();
+        }
+        vm.step_instruction().unwrap();
+        assert_eq!(vm.get_current_step(), i + 1);
+        assert_eq!(*vm.get_integer(dst).unwrap(), Felt252::from(9));
+        assert_eq!(vm.get_pc(), (location + 2usize).unwrap());
+        assert_eq!(vm.get_ap(), (dst + 1usize).unwrap());
+    }
+}

@@ -44,6 +44,10 @@ use super::errors::runner_errors::RunnerError;
 use super::runners::builtin_runner::{ModBuiltinRunner, RC_N_PARTS_STANDARD};
 use super::runners::cairo_pie::CairoPie;
 
+// Entry points often touch only a small fraction of a large contract.
+const CACHE_PAGE_SIZE: usize = 64;
+type InstructionPage = Box<[Option<Instruction>; CACHE_PAGE_SIZE]>;
+
 const MAX_TRACEBACK_ENTRIES: u32 = 20;
 
 #[derive(PartialEq, Eq, Debug)]
@@ -129,7 +133,7 @@ pub struct VirtualMachine {
     run_finished: bool,
     // This flag is a parallel to the one in `struct CairoRunConfig`.
     pub(crate) disable_trace_padding: bool,
-    instruction_cache: Vec<Option<Instruction>>,
+    instruction_cache: Vec<Option<InstructionPage>>,
     #[cfg(feature = "test_utils")]
     pub(crate) hooks: Option<Box<dyn crate::vm::hooks::StepHooks>>,
     pub(crate) relocation_table: Option<Vec<usize>>,
@@ -441,12 +445,7 @@ impl VirtualMachine {
     }
 
     #[inline]
-    fn run_instruction(&mut self, instruction: &Instruction) -> Result<(), VirtualMachineError> {
-        let (operands, operands_addresses, deduced_operands) =
-            self.compute_operands(instruction)?;
-        self.insert_deduced_operands(deduced_operands, &operands, &operands_addresses)?;
-        self.opcode_assertions(instruction, &operands)?;
-
+    fn record_step(&mut self, instruction: &Instruction, operands_addresses: &OperandsAddresses) {
         if let Some(ref mut trace) = &mut self.trace {
             trace.push(TraceEntry {
                 pc: self.run_context.pc,
@@ -478,6 +477,65 @@ impl VirtualMachine {
             .memory
             .mark_as_accessed(operands_addresses.op1_addr);
         self.segments.memory.mark_as_accessed(self.run_context.pc);
+    }
+
+    /// Fast path for [ap] = res, ap++. Only use it when the destination
+    /// is new and both inputs are known. Keep deductions, builtins and
+    /// prefilled destinations on the general path.
+    #[inline]
+    fn try_stack_write(&mut self, instruction: &Instruction) -> Result<bool, VirtualMachineError> {
+        let dst_addr = self.run_context.get_ap();
+        if self.segments.memory.operand(dst_addr).is_some() {
+            return Ok(false);
+        }
+        let op0_addr = self.run_context.compute_op0_addr(instruction)?;
+        let Some(op0) = self.segments.memory.operand(op0_addr) else {
+            return Ok(false);
+        };
+        let op1_addr = self.run_context.compute_op1_addr(instruction, Some(&op0))?;
+        let Some(op1) = self.segments.memory.operand(op1_addr) else {
+            return Ok(false);
+        };
+        let Some(value) = self.compute_res(instruction, &op0, &op1)? else {
+            return Ok(false);
+        };
+        self.segments
+            .memory
+            .insert(dst_addr, value)
+            .map_err(VirtualMachineError::Memory)?;
+        self.record_step(
+            instruction,
+            &OperandsAddresses {
+                dst_addr,
+                op0_addr,
+                op1_addr,
+            },
+        );
+        self.run_context.ap += 1;
+        self.run_context.pc = (self.run_context.pc + instruction.size())?;
+        self.current_step += 1;
+        Ok(true)
+    }
+
+    #[inline]
+    fn run_instruction(&mut self, instruction: &Instruction) -> Result<(), VirtualMachineError> {
+        if instruction.opcode == Opcode::AssertEq
+            && instruction.dst_register == crate::types::instruction::Register::AP
+            && instruction.off0 == 0
+            && instruction.ap_update == ApUpdate::Add1
+            && instruction.fp_update == FpUpdate::Regular
+            && instruction.pc_update == PcUpdate::Regular
+            && instruction.opcode_extension == OpcodeExtension::Stone
+            && self.try_stack_write(instruction)?
+        {
+            return Ok(());
+        }
+        let (operands, operands_addresses, deduced_operands) =
+            self.compute_operands(instruction)?;
+        self.insert_deduced_operands(deduced_operands, &operands, &operands_addresses)?;
+        self.opcode_assertions(instruction, &operands)?;
+
+        self.record_step(instruction, &operands_addresses);
 
         if instruction.opcode_extension == OpcodeExtension::Blake
             || instruction.opcode_extension == OpcodeExtension::BlakeFinalize
@@ -627,16 +685,24 @@ impl VirtualMachine {
 
             // Copy only the decoded instruction. The cache stays with the VM
             // during a step. Preserve the original cold cache on failure.
-            let instruction = match self.instruction_cache.get(pc).copied().flatten() {
+            let page = pc / CACHE_PAGE_SIZE;
+            let index = pc % CACHE_PAGE_SIZE;
+            let instruction = match self
+                .instruction_cache
+                .get(page)
+                .and_then(|p| p.as_ref()?[index])
+            {
                 Some(decoded) => decoded,
                 None => {
                     let decoded = self.decode_current_instruction().inspect_err(|_| {
                         self.instruction_cache.clear();
                     })?;
-                    if pc >= self.instruction_cache.len() {
-                        self.instruction_cache.resize(pc + 1, None);
+                    if page >= self.instruction_cache.len() {
+                        self.instruction_cache.resize_with(page + 1, || None);
                     }
-                    self.instruction_cache[pc] = Some(decoded);
+                    self.instruction_cache[page]
+                        .get_or_insert_with(|| Box::new([None; CACHE_PAGE_SIZE]))[index] =
+                        Some(decoded);
                     decoded
                 }
             };
@@ -1085,7 +1151,7 @@ impl VirtualMachine {
         data: &[MaybeRelocatable],
     ) -> Result<Relocatable, MemoryError> {
         if ptr.segment_index == 0 {
-            self.instruction_cache.resize(data.len(), None);
+            self.instruction_cache.clear();
         }
         self.segments.load_data(ptr, data)
     }
