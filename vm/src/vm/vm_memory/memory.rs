@@ -2,6 +2,7 @@ use std::{borrow::Cow, collections::HashMap, fmt};
 
 use crate::types::errors::math_errors::MathError;
 use crate::vm::runners::cairo_pie::CairoPieMemory;
+use crate::vm::vm_core::{InstructionPage, CACHE_PAGE_SIZE};
 use crate::Felt252;
 use crate::{
     types::relocatable::{MaybeRelocatable, Relocatable},
@@ -159,6 +160,7 @@ impl AddressSet {
 
 pub struct Memory {
     prepared: Option<ProgramKey>,
+    pub(crate) instruction_cache: Vec<Option<InstructionPage>>,
     pub(crate) data: Vec<Vec<MemoryCell>>,
     /// Temporary segments are used when it's necessary to write data, but we
     /// don't know yet where it will be located. These segments will eventually
@@ -182,6 +184,7 @@ use std::sync::{Arc, Weak};
 type ProgramKey = (Weak<SharedProgramData>, usize);
 struct ProgramBuffers {
     key: ProgramKey,
+    decoded: Vec<Option<InstructionPage>>,
     code: Vec<MemoryCell>,
     stack: Vec<MemoryCell>,
 }
@@ -203,6 +206,14 @@ impl Drop for Memory {
         }
         let mut code = std::mem::take(&mut self.data[0]);
         code.truncate(key.1);
+        // Reuse only complete pages of the immutable, accessed integer
+        // prefix. The last partial page may contain invocation-specific
+        // instructions or the runner suffix and must be dropped.
+        let mut decoded = std::mem::take(&mut self.instruction_cache);
+        decoded.truncate(key.1 / CACHE_PAGE_SIZE);
+        if decoded.capacity() > 524288 / CACHE_PAGE_SIZE {
+            decoded = Vec::new();
+        }
         let mut stack = std::mem::take(&mut self.data[1]);
         stack.clear();
         if stack.capacity() > 1048576 {
@@ -216,7 +227,12 @@ impl Drop for Memory {
             if pool.len() == 8 {
                 pool.remove(0);
             }
-            pool.push(ProgramBuffers { key, code, stack });
+            pool.push(ProgramBuffers {
+                key,
+                code,
+                stack,
+                decoded,
+            });
         });
     }
 }
@@ -225,6 +241,7 @@ impl Memory {
     pub fn new() -> Memory {
         Memory {
             prepared: None,
+            instruction_cache: Vec::new(),
             data: Vec::new(),
             temp_data: Vec::new(),
             relocation_rules: HashMap::new(),
@@ -233,6 +250,7 @@ impl Memory {
         }
     }
 
+    #[inline]
     fn get_segment(&mut self, key: Relocatable) -> Result<&mut Vec<MemoryCell>, MemoryError> {
         let (value_index, _) = from_relocatable_to_indexes(key);
         let data = if key.segment_index.is_negative() {
@@ -269,6 +287,7 @@ impl Memory {
             .ok()
             .flatten();
         if let Some(b) = cached {
+            self.instruction_cache = b.decoded;
             self.data[0] = b.code;
             self.data[1] = b.stack;
             self.prepared = Some(b.key);
@@ -348,6 +367,36 @@ impl Memory {
         self.insert(dst, value)
     }
 
+    /// Contiguous loads into a segment with no validation cannot conflict
+    /// or observe the usual reverse insertion order. Leave holes, overlaps
+    /// and addresses with validation to the general implementation.
+    pub(crate) fn append_data(
+        &mut self,
+        ptr: Relocatable,
+        data: &[MaybeRelocatable],
+    ) -> Result<bool, MemoryError> {
+        if data.is_empty()
+            || ptr.segment_index < 0
+            || matches!(
+                self.validation_rules.get(ptr.segment_index as usize),
+                Some(Some(_))
+            )
+        {
+            return Ok(false);
+        }
+        let Some(segment) = self.data.get_mut(ptr.segment_index as usize) else {
+            return Ok(false);
+        };
+        if ptr.offset != segment.len() {
+            return Ok(false);
+        }
+        segment
+            .try_reserve(data.len())
+            .map_err(|_| MemoryError::VecCapacityExceeded)?;
+        segment.extend(data.iter().cloned().map(MemoryCell::new));
+        Ok(true)
+    }
+
     /// Inserts a value into a memory address
     /// Will return an Error if the segment index given by the address corresponds to a non-allocated segment,
     /// or if the inserted value is inconsistent with the current value at the memory cell
@@ -363,7 +412,14 @@ impl Memory {
         //Check if the element is inserted next to the last one on the segment
         //Forgoing this check would allow data to be inserted in a different index
         let len = segment.len();
-        if len <= value_offset {
+        if len == value_offset {
+            segment
+                .try_reserve(1)
+                .map_err(|_| MemoryError::VecCapacityExceeded)?;
+            segment.push(MemoryCell::new(val));
+            return self.validate_memory_cell(key);
+        }
+        if len < value_offset {
             let new_len = value_offset
                 .checked_add(1)
                 .ok_or(MemoryError::VecCapacityExceeded)?;
@@ -788,6 +844,7 @@ impl Memory {
         Ok(())
     }
 
+    #[inline]
     fn get_segment_cells(&self, idx: isize) -> Option<&[MemoryCell]> {
         if idx.is_negative() {
             self.temp_data.get(-(idx + 1) as usize).map(Vec::as_slice)

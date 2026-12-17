@@ -45,8 +45,8 @@ use super::runners::builtin_runner::{ModBuiltinRunner, RC_N_PARTS_STANDARD};
 use super::runners::cairo_pie::CairoPie;
 
 // Entry points often touch only a small fraction of a large contract.
-const CACHE_PAGE_SIZE: usize = 64;
-type InstructionPage = Box<[Option<Instruction>; CACHE_PAGE_SIZE]>;
+pub(crate) const CACHE_PAGE_SIZE: usize = 64;
+pub(crate) type InstructionPage = Box<[Option<Instruction>; CACHE_PAGE_SIZE]>;
 
 const MAX_TRACEBACK_ENTRIES: u32 = 20;
 
@@ -133,7 +133,6 @@ pub struct VirtualMachine {
     run_finished: bool,
     // This flag is a parallel to the one in `struct CairoRunConfig`.
     pub(crate) disable_trace_padding: bool,
-    instruction_cache: Vec<Option<InstructionPage>>,
     #[cfg(feature = "test_utils")]
     pub(crate) hooks: Option<Box<dyn crate::vm::hooks::StepHooks>>,
     pub(crate) relocation_table: Option<Vec<usize>>,
@@ -165,7 +164,6 @@ impl VirtualMachine {
             rc_limits: None,
             run_finished: false,
             disable_trace_padding,
-            instruction_cache: Vec::new(),
             #[cfg(feature = "test_utils")]
             hooks: None,
             relocation_table: None,
@@ -688,6 +686,8 @@ impl VirtualMachine {
             let page = pc / CACHE_PAGE_SIZE;
             let index = pc % CACHE_PAGE_SIZE;
             let instruction = match self
+                .segments
+                .memory
                 .instruction_cache
                 .get(page)
                 .and_then(|p| p.as_ref()?[index])
@@ -695,12 +695,15 @@ impl VirtualMachine {
                 Some(decoded) => decoded,
                 None => {
                     let decoded = self.decode_current_instruction().inspect_err(|_| {
-                        self.instruction_cache.clear();
+                        self.segments.memory.instruction_cache.clear();
                     })?;
-                    if page >= self.instruction_cache.len() {
-                        self.instruction_cache.resize_with(page + 1, || None);
+                    if page >= self.segments.memory.instruction_cache.len() {
+                        self.segments
+                            .memory
+                            .instruction_cache
+                            .resize_with(page + 1, || None);
                     }
-                    self.instruction_cache[page]
+                    self.segments.memory.instruction_cache[page]
                         .get_or_insert_with(|| Box::new([None; CACHE_PAGE_SIZE]))[index] =
                         Some(decoded);
                     decoded
@@ -708,7 +711,7 @@ impl VirtualMachine {
             };
             if !self.skip_instruction_execution {
                 self.run_instruction(&instruction).inspect_err(|_| {
-                    self.instruction_cache.clear();
+                    self.segments.memory.instruction_cache.clear();
                 })?;
             } else {
                 self.run_context.pc += instruction.size();
@@ -1151,7 +1154,7 @@ impl VirtualMachine {
         data: &[MaybeRelocatable],
     ) -> Result<Relocatable, MemoryError> {
         if ptr.segment_index == 0 {
-            self.instruction_cache.clear();
+            self.segments.memory.instruction_cache.clear();
         }
         self.segments.load_data(ptr, data)
     }
@@ -1544,7 +1547,6 @@ impl VirtualMachineBuilder {
             segments: self.segments,
             rc_limits: None,
             run_finished: self.run_finished,
-            instruction_cache: Vec::new(),
             #[cfg(feature = "test_utils")]
             hooks: self.hooks,
             relocation_table: None,

@@ -69,6 +69,9 @@ impl MemorySegmentManager {
         ptr: Relocatable,
         data: &[MaybeRelocatable],
     ) -> Result<Relocatable, MemoryError> {
+        if self.memory.append_data(ptr, data)? {
+            return (ptr + data.len()).map_err(MemoryError::Math);
+        }
         // Starting from the end ensures any necessary resize
         // is performed once with enough room for everything
         for (num, value) in data.iter().enumerate().rev() {

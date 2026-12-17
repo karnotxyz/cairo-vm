@@ -357,3 +357,78 @@ fn reused_cairo_one_program_is_identity_scoped_and_drops_suffix_and_stack() {
         assert!(r.vm.step_instruction().is_err());
     }
 }
+
+#[test]
+fn prepared_program_never_reuses_instructions_from_the_suffix() {
+    use cairo_vm::{
+        types::{layout_name::LayoutName, program::Program},
+        vm::runners::cairo_runner::CairoRunner,
+    };
+    let push = Felt252::from(0x480680017fff8000u64);
+    let mut code = vec![Felt252::ZERO.into(); 4097];
+    code[0] = push.into();
+    code[1] = Felt252::ONE.into();
+    let program = Program::new(
+        vec![],
+        code,
+        Some(0),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        vec![],
+        None,
+    )
+    .unwrap();
+    for valid in [true, false, true] {
+        let mut runner =
+            CairoRunner::new(&program, LayoutName::plain, None, false, false, false).unwrap();
+        runner.initialize_function_runner_cairo_1(&[]).unwrap();
+        runner
+            .initialize_function_entrypoint(0, vec![], Felt252::ZERO.into())
+            .unwrap();
+        runner.initialize_vm().unwrap();
+        let vm = &mut runner.vm;
+        vm.step_instruction().unwrap();
+        let suffix: Relocatable = (0, 4097).into();
+        vm.insert_value(suffix, if valid { push } else { Felt252::MAX })
+            .unwrap();
+        vm.insert_value((suffix + 1usize).unwrap(), Felt252::TWO)
+            .unwrap();
+        vm.set_pc(suffix);
+        assert_eq!(vm.step_instruction().is_ok(), valid);
+    }
+}
+
+#[test]
+fn bulk_load_keeps_reverse_validation_and_partial_writes() {
+    use cairo_vm::vm::{errors::memory_errors::MemoryError, vm_memory::memory::ValidationRule};
+    let mut vm = VirtualMachine::new(false, false);
+    let ptr = vm.add_memory_segment();
+    let input = [
+        Felt252::ONE.into(),
+        Felt252::TWO.into(),
+        Felt252::ZERO.into(),
+    ];
+    let end = vm.load_data(ptr, &input).unwrap();
+    assert_eq!(end, (ptr + 3usize).unwrap());
+    assert_eq!(vm.load_data(ptr, &input).unwrap(), end);
+    assert!(vm.load_data(ptr, &[Felt252::ZERO.into()]).is_err());
+    let next = (end + 1usize).unwrap();
+    vm.segments.memory.add_validation_rule(
+        0,
+        ValidationRule(Box::new(move |_, addr| {
+            if addr == next {
+                Err(MemoryError::UnknownMemoryCell(Box::new(addr)))
+            } else {
+                Ok(vec![addr])
+            }
+        })),
+    );
+    assert!(vm.load_data(end, &input).is_err());
+    assert!(vm.get_maybe(&end).is_none());
+    assert_eq!(*vm.get_integer(next).unwrap(), Felt252::TWO);
+    assert_eq!(
+        *vm.get_integer((next + 1usize).unwrap()).unwrap(),
+        Felt252::ZERO
+    );
+}

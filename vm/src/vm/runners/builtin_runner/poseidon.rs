@@ -70,9 +70,9 @@ impl PoseidonBuiltinRunner {
         let first_input_addr = (address - index)?;
         let first_output_addr = (first_input_addr + INPUT_CELLS_PER_POSEIDON as usize)?;
 
-        let mut input_felts = vec![];
+        let mut input = [Felt252::ZERO; INPUT_CELLS_PER_POSEIDON as usize];
 
-        for i in 0..INPUT_CELLS_PER_POSEIDON as usize {
+        for (i, slot) in input.iter_mut().enumerate() {
             let m_index = (first_input_addr + i)?;
             let val = match memory.get(&m_index) {
                 Some(value) => *value
@@ -83,10 +83,8 @@ impl PoseidonBuiltinRunner {
                     ))))?,
                 _ => return Ok(None),
             };
-            input_felts.push(val)
+            *slot = val;
         }
-        // n_input_cells is fixed to 3, so this try_into will never fail
-        let input: [Felt252; 3] = input_felts.try_into().unwrap();
         thread_local! {
             static HASHES: RefCell<HashMap<[Felt252;3],[Felt252;3]>> = Default::default();
         }
