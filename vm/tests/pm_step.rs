@@ -305,3 +305,55 @@ fn cairo_one_suffix_reservation_preserves_holes_and_access_flags() {
         .insert_value((0isize, usize::MAX).into(), Felt252::ZERO)
         .is_err());
 }
+
+#[test]
+fn reused_cairo_one_program_is_identity_scoped_and_drops_suffix_and_stack() {
+    use cairo_vm::{
+        types::{layout_name::LayoutName, program::Program},
+        vm::runners::cairo_runner::CairoRunner,
+    };
+    let make = |v: Felt252| {
+        Program::new(
+            vec![],
+            vec![v.into(); 4096],
+            Some(0),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            vec![],
+            None,
+        )
+        .unwrap()
+    };
+    let a = make(Felt252::ONE);
+    let b = make(Felt252::TWO);
+    for (i, p) in [&a, &a, &b, &a, &b].into_iter().enumerate() {
+        let mut r = CairoRunner::new(p, LayoutName::plain, None, false, false, false).unwrap();
+        r.initialize_function_runner_cairo_1(&[]).unwrap();
+        let code = (0, 0).into();
+        let suffix = (0, 4096).into();
+        let slot = (1, 45).into();
+        assert!(r.vm.get_maybe(&suffix).is_none());
+        assert!(r.vm.get_maybe(&slot).is_none());
+        assert_eq!(
+            r.vm.get_maybe(&code).is_some(),
+            std::env::var("MADARA_PM_VM_REUSE").as_deref() == Ok("1")
+        );
+        r.vm.insert_value(suffix, Felt252::from(i)).unwrap();
+        r.vm.insert_value(slot, Felt252::from(i)).unwrap();
+        r.initialize_function_entrypoint(0, vec![], Felt252::ZERO.into())
+            .unwrap();
+        assert_eq!(
+            *r.vm.get_integer(code).unwrap(),
+            if std::ptr::eq(p, &a) {
+                Felt252::ONE
+            } else {
+                Felt252::TWO
+            }
+        );
+        assert!(r.vm.is_accessed(&code).unwrap());
+        assert!(r.vm.delete_unaccessed(code).is_err());
+        assert!(r.vm.insert_value(code, Felt252::ZERO).is_err());
+        assert!(r.vm.step_instruction().is_err());
+    }
+}

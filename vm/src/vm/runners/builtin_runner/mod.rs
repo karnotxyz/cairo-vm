@@ -51,7 +51,7 @@ fn cached_builtin<const N: usize, V: Copy>(
         }
         let value = compute();
         let mut table = table.borrow_mut();
-        if table.len() >= 32768 {
+        if table.len() >= 131072 {
             table.clear();
         }
         table.insert(input, value);

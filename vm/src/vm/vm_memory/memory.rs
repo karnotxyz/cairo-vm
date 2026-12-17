@@ -158,6 +158,7 @@ impl AddressSet {
 }
 
 pub struct Memory {
+    prepared: Option<ProgramKey>,
     pub(crate) data: Vec<Vec<MemoryCell>>,
     /// Temporary segments are used when it's necessary to write data, but we
     /// don't know yet where it will be located. These segments will eventually
@@ -175,9 +176,55 @@ pub struct Memory {
     validation_rules: Vec<Option<ValidationRule>>,
 }
 
+use crate::types::program::SharedProgramData;
+use std::sync::{Arc, Weak};
+
+type ProgramKey = (Weak<SharedProgramData>, usize);
+struct ProgramBuffers {
+    key: ProgramKey,
+    code: Vec<MemoryCell>,
+    stack: Vec<MemoryCell>,
+}
+
+thread_local! {
+    static PROGRAMS: std::cell::RefCell<Vec<ProgramBuffers>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+// Only retain accessed integer bytecode. Such cells cannot be overwritten,
+// deleted or relocated. Discard every suffix and execution cell, including
+// on a failed call. A Weak prevents ABA and detects Arc::make_mut.
+impl Drop for Memory {
+    fn drop(&mut self) {
+        let Some(key) = self.prepared.take() else {
+            return;
+        };
+        if self.data.len() < 2 || self.data[0].len() < key.1 || self.data[0].capacity() > 524288 {
+            return;
+        }
+        let mut code = std::mem::take(&mut self.data[0]);
+        code.truncate(key.1);
+        let mut stack = std::mem::take(&mut self.data[1]);
+        stack.clear();
+        if stack.capacity() > 1048576 {
+            stack = Vec::new()
+        }
+        let _ = PROGRAMS.try_with(|pool| {
+            let Ok(mut pool) = pool.try_borrow_mut() else {
+                return;
+            };
+            pool.retain(|b| b.key.0.strong_count() != 0 && !b.key.0.ptr_eq(&key.0));
+            if pool.len() == 8 {
+                pool.remove(0);
+            }
+            pool.push(ProgramBuffers { key, code, stack });
+        });
+    }
+}
+
 impl Memory {
     pub fn new() -> Memory {
         Memory {
+            prepared: None,
             data: Vec::new(),
             temp_data: Vec::new(),
             relocation_rules: HashMap::new(),
@@ -196,6 +243,55 @@ impl Memory {
         let data_len = data.len();
         data.get_mut(value_index)
             .ok_or_else(|| MemoryError::UnallocatedSegment(Box::new((value_index, data_len))))
+    }
+
+    pub(crate) fn prepare_code(
+        &mut self,
+        program: &Arc<SharedProgramData>,
+    ) -> Result<(), MemoryError> {
+        let n = program.data.len();
+        if !(1024..524288).contains(&n)
+            || self.data.len() < 2
+            || !self.data[0].is_empty()
+            || !self.data[1].is_empty()
+            || matches!(self.validation_rules.first(), Some(Some(_)))
+        {
+            return Ok(());
+        }
+        let cached = PROGRAMS
+            .try_with(|pool| {
+                let mut pool = pool.try_borrow_mut().ok()?;
+                let i = pool
+                    .iter()
+                    .position(|b| std::ptr::eq(b.key.0.as_ptr(), Arc::as_ptr(program)))?;
+                Some(pool.swap_remove(i))
+            })
+            .ok()
+            .flatten();
+        if let Some(b) = cached {
+            self.data[0] = b.code;
+            self.data[1] = b.stack;
+            self.prepared = Some(b.key);
+        } else if program
+            .data
+            .iter()
+            .all(|v| matches!(v, MaybeRelocatable::Int(_)))
+        {
+            self.data[0]
+                .try_reserve(n + 2)
+                .map_err(|_| MemoryError::VecCapacityExceeded)?;
+            if self.initialize_program_prefix(&program.data)? {
+                self.prepared = Some((Arc::downgrade(program), n));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_code(&self, program: &Arc<SharedProgramData>) -> bool {
+        self.prepared
+            .as_ref()
+            .is_some_and(|(k, _)| std::ptr::eq(k.as_ptr(), Arc::as_ptr(program)))
+            && !matches!(self.validation_rules.first(), Some(Some(_)))
     }
 
     /// Fill a fresh program prefix in one pass. Blockifier may already have
@@ -228,6 +324,28 @@ impl Memory {
         }
         segment.extend(program[filled..].iter().map(accessed));
         Ok(true)
+    }
+
+    /// The common [ap] = result case needs no hole initialization, address
+    /// conversion or conflict check. Retain validation, including on errors.
+    #[inline]
+    pub(crate) fn write_stack(
+        &mut self,
+        dst: Relocatable,
+        value: MaybeRelocatable,
+    ) -> Result<(), MemoryError> {
+        if dst.segment_index == 1 {
+            if let Some(stack) = self.data.get_mut(1) {
+                if dst.offset == stack.len() {
+                    stack
+                        .try_reserve(1)
+                        .map_err(|_| MemoryError::VecCapacityExceeded)?;
+                    stack.push(MemoryCell::new(value));
+                    return self.validate_memory_cell(dst);
+                }
+            }
+        }
+        self.insert(dst, value)
     }
 
     /// Inserts a value into a memory address
@@ -840,7 +958,16 @@ impl Memory {
             .is_accessed())
     }
 
+    #[inline]
     pub fn mark_as_accessed(&mut self, addr: Relocatable) {
+        if addr.segment_index == 0
+            && self
+                .prepared
+                .as_ref()
+                .is_some_and(|(_, len)| addr.offset < *len)
+        {
+            return;
+        }
         let (i, j) = from_relocatable_to_indexes(addr);
         let data = if addr.segment_index < 0 {
             &mut self.temp_data
@@ -858,11 +985,17 @@ impl Memory {
         segment_index: usize,
     ) -> Option<usize> {
         let segment = self.data.get(segment_index)?;
+        let prefix = if segment_index == 0 {
+            self.prepared.as_ref().map_or(0, |(_, n)| *n)
+        } else {
+            0
+        };
         Some(
-            segment
-                .iter()
-                .filter(|x| x.is_some() && x.is_accessed())
-                .count(),
+            prefix
+                + segment[prefix..]
+                    .iter()
+                    .filter(|x| x.is_some() && x.is_accessed())
+                    .count(),
         )
     }
 

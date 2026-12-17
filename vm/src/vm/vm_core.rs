@@ -501,7 +501,7 @@ impl VirtualMachine {
         };
         self.segments
             .memory
-            .insert(dst_addr, value)
+            .write_stack(dst_addr, value)
             .map_err(VirtualMachineError::Memory)?;
         self.record_step(
             instruction,
@@ -3637,7 +3637,7 @@ mod tests {
 
         //Check that the following addresses have been accessed:
         // Addresses have been copied from python execution:
-        let mem = vm.segments.memory.data;
+        let mem = &vm.segments.memory.data;
         assert!(mem[1][0].is_accessed());
         assert!(mem[1][1].is_accessed());
     }
@@ -5424,7 +5424,7 @@ mod tests {
 
         //Check that the following addresses have been accessed:
         // Addresses have been copied from python execution:
-        let mem = vm.segments.memory.data;
+        let mem = &vm.segments.memory.data;
         assert!(mem[1][0].is_accessed());
         assert!(mem[1][1].is_accessed());
     }

@@ -504,8 +504,13 @@ impl CairoRunner {
                 .vm
                 .segments
                 .memory
-                .initialize_program_prefix(program)
-                .map_err(RunnerError::MemoryInitializationError)?
+                .has_code(&self.program.shared_program_data)
+                && !self
+                    .vm
+                    .segments
+                    .memory
+                    .initialize_program_prefix(program)
+                    .map_err(RunnerError::MemoryInitializationError)?
         {
             self.vm
                 .load_data(prog_base, program)
@@ -1401,6 +1406,19 @@ impl CairoRunner {
         self.program.builtins = program_builtins.to_vec();
         self.initialize_program_builtins()?;
         self.initialize_segments(self.program_base);
+        // Opt in only for callers that want bytecode visible before the
+        // extra data is inserted. Other runners retain lazy initialization.
+        static PRELOAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PRELOAD.get_or_init(|| std::env::var("MADARA_PM_VM_REUSE").as_deref() == Ok("1"))
+            && self.program_base == Some((0, 0).into())
+            && !self.is_proof_mode()
+        {
+            self.vm
+                .segments
+                .memory
+                .prepare_code(&self.program.shared_program_data)
+                .map_err(RunnerError::MemoryInitializationError)?;
+        }
         Ok(())
     }
 
