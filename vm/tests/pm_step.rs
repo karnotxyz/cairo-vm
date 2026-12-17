@@ -68,3 +68,35 @@ fn operand_relocation_is_preserved() {
     vm.step_instruction().unwrap();
     assert_eq!(vm.get_relocatable(ap).unwrap(), (real + 4usize).unwrap());
 }
+
+#[test]
+fn contiguous_inserts_still_validate_and_reject_overwrites() {
+    use cairo_vm::vm::{errors::memory_errors::MemoryError, vm_memory::memory::ValidationRule};
+    let mut vm = VirtualMachine::new(false, false);
+    let base = vm.add_memory_segment();
+    let second = (base + 1usize).unwrap();
+    vm.segments.memory.add_validation_rule(
+        0,
+        ValidationRule(Box::new(move |_, addr| {
+            if addr == second {
+                Err(MemoryError::UnknownMemoryCell(Box::new(addr)))
+            } else {
+                Ok(vec![addr])
+            }
+        })),
+    );
+    vm.insert_value(base, Felt252::ONE).unwrap();
+    vm.insert_value(base, Felt252::ONE).unwrap();
+    assert!(matches!(
+        vm.insert_value(base, Felt252::ZERO),
+        Err(MemoryError::InconsistentMemory(_))
+    ));
+    assert!(matches!(
+        vm.insert_value(second, Felt252::ONE),
+        Err(MemoryError::UnknownMemoryCell(_))
+    ));
+    assert_eq!(*vm.get_integer(base).unwrap(), Felt252::ONE);
+    let tmp = vm.add_temporary_segment();
+    vm.insert_value(tmp, base).unwrap();
+    assert_eq!(vm.get_relocatable(tmp).unwrap(), base);
+}
