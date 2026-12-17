@@ -286,3 +286,22 @@ fn sparse_program_stack_writes_require_inputs_and_check_existing_values() {
         assert_eq!(vm.get_ap(), (dst + 1usize).unwrap());
     }
 }
+
+#[test]
+fn cairo_one_suffix_reservation_preserves_holes_and_access_flags() {
+    let mut vm = VirtualMachine::new(false, false);
+    let base = vm.add_memory_segment();
+    let cost = vm.add_memory_segment();
+    let ret = (base + 65536usize).unwrap();
+    let ptr = (ret + 1usize).unwrap();
+    vm.insert_value(ret, Felt252::ONE).unwrap();
+    assert!(vm.get_maybe(&ptr).is_none());
+    vm.insert_value(ptr, cost).unwrap();
+    assert!(vm.get_maybe(&base).is_none());
+    assert_eq!(vm.get_relocatable(ptr).unwrap(), cost);
+    assert!(!vm.is_accessed(&ret).unwrap());
+    assert!(vm.insert_value(ret, Felt252::ZERO).is_err());
+    assert!(vm
+        .insert_value((0isize, usize::MAX).into(), Felt252::ZERO)
+        .is_err());
+}

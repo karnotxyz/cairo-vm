@@ -244,13 +244,20 @@ impl Memory {
 
         //Check if the element is inserted next to the last one on the segment
         //Forgoing this check would allow data to be inserted in a different index
-        let (len, capacity) = (segment.len(), segment.capacity());
+        let len = segment.len();
         if len <= value_offset {
             let new_len = value_offset
                 .checked_add(1)
                 .ok_or(MemoryError::VecCapacityExceeded)?;
+            // Cairo 1 writes the return opcode and the builtin-cost pointer
+            // just past the bytecode before initializing the program. Leave
+            // room for both so the second write never copies a large prefix.
+            let spare = usize::from(key.segment_index == 0 && len == 0 && value_offset >= 1024);
+            let additional = (new_len - len)
+                .checked_add(spare)
+                .ok_or(MemoryError::VecCapacityExceeded)?;
             segment
-                .try_reserve(new_len.saturating_sub(capacity))
+                .try_reserve(additional)
                 .map_err(|_| MemoryError::VecCapacityExceeded)?;
             segment.resize(new_len, MemoryCell::NONE);
         }
