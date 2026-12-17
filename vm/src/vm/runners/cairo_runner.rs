@@ -498,13 +498,21 @@ impl CairoRunner {
         let prog_base = self.program_base.ok_or(RunnerError::NoProgBase)?;
         let exec_base = self.execution_base.ok_or(RunnerError::NoExecBase)?;
         self.initial_pc = Some((prog_base + entrypoint)?);
-        self.vm
-            .load_data(prog_base, &self.program.shared_program_data.data)
-            .map_err(RunnerError::MemoryInitializationError)?;
-
-        // Mark all addresses from the program segment as accessed
-        for i in 0..self.program.shared_program_data.data.len() {
-            self.vm.segments.memory.mark_as_accessed((prog_base + i)?);
+        let program = &self.program.shared_program_data.data;
+        if prog_base != Relocatable::from((0, 0))
+            || !self
+                .vm
+                .segments
+                .memory
+                .initialize_program_prefix(program)
+                .map_err(RunnerError::MemoryInitializationError)?
+        {
+            self.vm
+                .load_data(prog_base, program)
+                .map_err(RunnerError::MemoryInitializationError)?;
+            for i in 0..program.len() {
+                self.vm.segments.memory.mark_as_accessed((prog_base + i)?);
+            }
         }
         self.vm
             .segments
@@ -683,11 +691,124 @@ impl CairoRunner {
         &self.program.builtins
     }
 
+    // Most instructions have no hint. For immutable programs, avoid hashing
+    // a full relocatable address on each step. Keep non-program PCs on the
+    // exact original map. Weak identity prevents reuse after mutation.
+    #[cfg(all(feature = "extensive_hints", not(feature = "test_utils")))]
+    fn program_hint_index(
+        &self,
+    ) -> Option<std::rc::Rc<[Option<crate::types::program::HintRange>]>> {
+        use crate::types::program::{HintRange, SharedProgramData};
+        use std::{
+            rc::Rc,
+            sync::{Arc, Weak},
+        };
+        type Entry = (Weak<SharedProgramData>, Rc<[Option<HintRange>]>);
+        thread_local! {
+            static INDEX: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let data = &self.program.shared_program_data;
+        INDEX.with(|index| {
+            let mut index = index.try_borrow_mut().ok()?;
+            if let Some((_, row)) = index
+                .iter()
+                .find(|(source, _)| std::ptr::eq(source.as_ptr(), Arc::as_ptr(data)))
+            {
+                return Some(row.clone());
+            }
+            index.retain(|(source, _)| source.strong_count() != 0);
+            let ranges = &data.hints_collection.hints_ranges;
+            let len = ranges
+                .keys()
+                .filter(|pc| pc.segment_index == 0)
+                .map(|pc| pc.offset)
+                .max()?
+                .checked_add(1)?;
+            if index.len() >= 16
+                || len > 262144
+                || index.iter().map(|(_, row)| row.len()).sum::<usize>() > 262144 - len
+            {
+                return None;
+            }
+            let mut row = vec![None; len];
+            for (pc, range) in ranges {
+                if pc.segment_index == 0 {
+                    row[pc.offset] = Some(*range);
+                }
+            }
+            let row: Rc<[_]> = row.into();
+            index.push((Arc::downgrade(data), row.clone()));
+            Some(row)
+        })
+    }
+
+    // A compiled table belongs to one immutable program. Runtime extensions
+    // shadow its ranges for this invocation only, including jumps to other
+    // segments. Keep the original range alive for the entire step even when
+    // a hint replaces its own PC.
+    #[cfg(all(feature = "extensive_hints", not(feature = "test_utils")))]
+    fn run_with_compiled_hints(
+        &mut self,
+        address: Relocatable,
+        processor: &mut dyn HintProcessor,
+        hints: &[Box<dyn Any>],
+    ) -> Result<(), VirtualMachineError> {
+        use crate::hint_processor::hint_processor_definition::HintExtension;
+        let ranges = &self
+            .program
+            .shared_program_data
+            .hints_collection
+            .hints_ranges;
+        let index = self.program_hint_index();
+        let mut overrides = HintExtension::new();
+        while self.vm.get_pc() != address && !processor.consumed() {
+            let pc = self.vm.get_pc();
+            let range = match &index {
+                Some(index) if pc.segment_index == 0 => index.get(pc.offset).copied().flatten(),
+                _ => ranges.get(&pc).copied(),
+            };
+            let current = if let Some(row) = overrides.get(&pc) {
+                row.as_slice()
+            } else if let Some((start, len)) = range {
+                let end = start
+                    .checked_add(len.get())
+                    .ok_or(VirtualMachineError::Unexpected)?;
+                hints
+                    .get(start..end)
+                    .ok_or(VirtualMachineError::Unexpected)?
+            } else {
+                &[]
+            };
+            let mut pending = Vec::new();
+            for (idx, hint) in current.iter().enumerate() {
+                let added = processor
+                    .execute_hint_extensive(&mut self.vm, &mut self.exec_scopes, hint)
+                    .map_err(|err| VirtualMachineError::Hint(Box::new((idx, err))))?;
+                if !added.is_empty() {
+                    pending.extend(added.into_iter().filter(|(_, row)| !row.is_empty()));
+                }
+            }
+            if !pending.is_empty() {
+                overrides.extend(pending);
+            }
+            self.vm.step_instruction()?;
+            processor.consume_step();
+        }
+        if self.vm.get_pc() != address {
+            return Err(VirtualMachineError::UnfinishedExecution);
+        }
+        Ok(())
+    }
+
     pub fn run_until_pc(
         &mut self,
         address: Relocatable,
         hint_processor: &mut dyn HintProcessor,
     ) -> Result<(), VirtualMachineError> {
+        #[cfg(all(feature = "extensive_hints", not(feature = "test_utils")))]
+        if let Some(hints) = hint_processor.compiled_hints(&self.program) {
+            return self.run_with_compiled_hints(address, hint_processor, &hints);
+        }
         let references = &self.program.shared_program_data.reference_manager;
         #[cfg(not(feature = "extensive_hints"))]
         let cached = hint_processor.compiled_hints(&self.program);

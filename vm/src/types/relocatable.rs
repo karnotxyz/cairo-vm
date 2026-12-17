@@ -111,7 +111,6 @@ impl Display for Relocatable {
 
 impl Add<usize> for Relocatable {
     type Output = Result<Relocatable, MathError>;
-    #[inline]
     fn add(self, other: usize) -> Result<Self, MathError> {
         self.offset
             .checked_add(other)
@@ -173,7 +172,6 @@ impl Add<&MaybeRelocatable> for Relocatable {
 
 impl Sub<usize> for Relocatable {
     type Output = Result<Relocatable, MathError>;
-    #[inline]
     fn sub(self, other: usize) -> Result<Self, MathError> {
         if self.offset < other {
             return Err(MathError::RelocatableSubUsizeNegOffset(Box::new((

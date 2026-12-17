@@ -67,7 +67,6 @@ impl MemoryCell {
         self.0[0] & Self::ACCESS_MASK == Self::ACCESS_MASK
     }
 
-    #[inline(always)]
     pub fn get_value(&self) -> Option<MaybeRelocatable> {
         self.is_some().then(|| (*self).into())
     }
@@ -199,6 +198,38 @@ impl Memory {
             .ok_or_else(|| MemoryError::UnallocatedSegment(Box::new((value_index, data_len))))
     }
 
+    /// Fill a fresh program prefix in one pass. Blockifier may already have
+    /// written the return instruction and builtin costs after this range.
+    /// Leave non-empty cells or custom validation to normal reverse insertion.
+    pub(crate) fn initialize_program_prefix(
+        &mut self,
+        program: &[MaybeRelocatable],
+    ) -> Result<bool, MemoryError> {
+        if matches!(self.validation_rules.first(), Some(Some(_))) {
+            return Ok(false);
+        }
+        let Some(segment) = self.data.first_mut() else {
+            return Ok(false);
+        };
+        let filled = segment.len().min(program.len());
+        if segment[..filled].iter().any(MemoryCell::is_some) {
+            return Ok(false);
+        }
+        segment
+            .try_reserve(program.len() - filled)
+            .map_err(|_| MemoryError::VecCapacityExceeded)?;
+        let accessed = |value: &MaybeRelocatable| {
+            let mut cell = MemoryCell::new(value.clone());
+            cell.mark_accessed();
+            cell
+        };
+        for (slot, value) in segment[..filled].iter_mut().zip(program) {
+            *slot = accessed(value);
+        }
+        segment.extend(program[filled..].iter().map(accessed));
+        Ok(true)
+    }
+
     /// Inserts a value into a memory address
     /// Will return an Error if the segment index given by the address corresponds to a non-allocated segment,
     /// or if the inserted value is inconsistent with the current value at the memory cell
@@ -210,15 +241,6 @@ impl Memory {
         let val = MaybeRelocatable::from(val);
         let segment = self.get_segment(key)?;
         let (_, value_offset) = from_relocatable_to_indexes(key);
-
-        // Consecutive stack writes need no gap filling or read-back.
-        if value_offset == segment.len() {
-            segment
-                .try_reserve(1)
-                .map_err(|_| MemoryError::VecCapacityExceeded)?;
-            segment.push(MemoryCell::new(val));
-            return self.validate_memory_cell(key);
-        }
 
         //Check if the element is inserted next to the last one on the segment
         //Forgoing this check would allow data to be inserted in a different index
@@ -280,7 +302,7 @@ impl Memory {
 
     /// Most operands already contain a final value. Only a reference to
     /// temporary memory needs to go through the relocation rules.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn operand(&self, addr: Relocatable) -> Option<MaybeRelocatable> {
         let value = self
             .get_segment_cells(addr.segment_index)?
@@ -641,7 +663,6 @@ impl Memory {
         Ok(())
     }
 
-    #[inline(always)]
     fn get_segment_cells(&self, idx: isize) -> Option<&[MemoryCell]> {
         if idx.is_negative() {
             self.temp_data.get(-(idx + 1) as usize).map(Vec::as_slice)
@@ -812,7 +833,6 @@ impl Memory {
             .is_accessed())
     }
 
-    #[inline(always)]
     pub fn mark_as_accessed(&mut self, addr: Relocatable) {
         let (i, j) = from_relocatable_to_indexes(addr);
         let data = if addr.segment_index < 0 {

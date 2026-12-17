@@ -236,7 +236,7 @@ impl VirtualMachine {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     fn update_registers(
         &mut self,
         instruction: &Instruction,
@@ -349,7 +349,6 @@ impl VirtualMachine {
     }
 
     ///Computes the value of res if possible
-    #[inline(always)]
     fn compute_res(
         &self,
         instruction: &Instruction,
@@ -364,7 +363,6 @@ impl VirtualMachine {
         }
     }
 
-    #[inline(always)]
     fn deduce_dst(
         &self,
         instruction: &Instruction,
@@ -378,7 +376,7 @@ impl VirtualMachine {
         Ok(dst)
     }
 
-    #[inline(always)]
+    #[inline]
     fn opcode_assertions(
         &self,
         instruction: &Instruction,
@@ -413,7 +411,7 @@ impl VirtualMachine {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn insert_deduced_operands(
         &mut self,
         deduced_operands: DeducedOperands,
@@ -664,7 +662,6 @@ impl VirtualMachine {
         Ok(())
     }
 
-    #[inline(always)]
     pub fn step(
         &mut self,
         hint_processor: &mut dyn HintProcessor,
@@ -740,7 +737,7 @@ impl VirtualMachine {
 
     /// Compute operands and result, trying to deduce them if normal memory access returns a None
     /// value.
-    #[inline(always)]
+    #[inline]
     pub fn compute_operands(
         &self,
         instruction: &Instruction,

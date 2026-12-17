@@ -30,7 +30,6 @@ impl RunContext {
         RunContext { pc, ap, fp }
     }
 
-    #[inline(always)]
     pub fn compute_dst_addr(
         &self,
         instruction: &Instruction,
@@ -46,7 +45,6 @@ impl RunContext {
         }
     }
 
-    #[inline(always)]
     pub fn compute_op0_addr(
         &self,
         instruction: &Instruction,
@@ -62,7 +60,6 @@ impl RunContext {
         }
     }
 
-    #[inline(always)]
     pub fn compute_op1_addr(
         &self,
         instruction: &Instruction,

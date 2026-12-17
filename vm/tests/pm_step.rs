@@ -100,3 +100,158 @@ fn contiguous_inserts_still_validate_and_reject_overwrites() {
     vm.insert_value(tmp, base).unwrap();
     assert_eq!(vm.get_relocatable(tmp).unwrap(), base);
 }
+
+#[test]
+fn program_initialization_preserves_suffix_access_and_conflicts() {
+    use cairo_vm::{
+        types::{layout_name::LayoutName, program::Program},
+        vm::runners::cairo_runner::CairoRunner,
+    };
+    let program = Program::new(
+        vec![],
+        vec![Felt252::ONE.into(), Felt252::TWO.into()],
+        Some(0),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        vec![],
+        None,
+    )
+    .unwrap();
+    for conflict in [false, true] {
+        let mut runner =
+            CairoRunner::new(&program, LayoutName::plain, None, false, false, false).unwrap();
+        runner.initialize_segments(None);
+        let base = runner.vm.get_pc();
+        let extra = (base + 2usize).unwrap();
+        runner.vm.insert_value(extra, Felt252::from(19)).unwrap();
+        if conflict {
+            runner.vm.insert_value(base, Felt252::ZERO).unwrap();
+        }
+        let init = runner.initialize_function_entrypoint(0, vec![], Felt252::ZERO.into());
+        assert_eq!(init.is_err(), conflict);
+        assert_eq!(
+            *runner.vm.get_integer(base).unwrap(),
+            if conflict {
+                Felt252::ZERO
+            } else {
+                Felt252::ONE
+            }
+        );
+        assert_eq!(
+            *runner.vm.get_integer((base + 1usize).unwrap()).unwrap(),
+            Felt252::TWO
+        );
+        assert_eq!(*runner.vm.get_integer(extra).unwrap(), Felt252::from(19));
+        assert_eq!(runner.vm.is_accessed(&base).unwrap(), !conflict);
+        assert!(!runner.vm.is_accessed(&extra).unwrap());
+    }
+}
+
+#[cfg(all(feature = "extensive_hints", not(feature = "test_utils")))]
+#[test]
+fn compiled_hints_have_run_local_extensions_and_consume_steps() {
+    use cairo_vm::{
+        hint_processor::hint_processor_definition::{
+            CompiledHints, HintExtension, HintProcessorLogic,
+        },
+        serde::deserialize_program::{FlowTrackingData, HintParams},
+        types::{exec_scope::ExecutionScopes, layout_name::LayoutName, program::Program},
+        vm::{
+            errors::hint_errors::HintError,
+            runners::cairo_runner::{CairoRunner, ResourceTracker},
+        },
+    };
+    use std::{any::Any, rc::Rc};
+    struct Processor {
+        table: CompiledHints,
+        seen: Vec<u8>,
+        steps: usize,
+        extend: bool,
+    }
+    impl ResourceTracker for Processor {
+        fn consume_step(&mut self) {
+            self.steps += 1;
+        }
+        fn consumed(&self) -> bool {
+            self.steps == 2
+        }
+    }
+    impl HintProcessorLogic for Processor {
+        fn compiled_hints(&self, _: &Program) -> Option<CompiledHints> {
+            Some(self.table.clone())
+        }
+        fn execute_hint(
+            &mut self,
+            _: &mut VirtualMachine,
+            _: &mut ExecutionScopes,
+            _: &Box<dyn Any>,
+        ) -> Result<(), HintError> {
+            panic!("expected extensive hint dispatch")
+        }
+        fn execute_hint_extensive(
+            &mut self,
+            _: &mut VirtualMachine,
+            _: &mut ExecutionScopes,
+            data: &Box<dyn Any>,
+        ) -> Result<HintExtension, HintError> {
+            let value = *data.downcast_ref::<u8>().unwrap();
+            self.seen.push(value);
+            let mut additions = HintExtension::new();
+            if self.extend && value == 1 {
+                additions.insert((0, 0).into(), vec![Box::new(99u8)]);
+                additions.insert((0, 2).into(), vec![Box::new(4u8)]);
+            }
+            if value == 2 {
+                additions.insert((0, 2).into(), vec![]);
+            }
+            Ok(additions)
+        }
+    }
+    let hint = HintParams {
+        code: "test".into(),
+        accessible_scopes: vec![],
+        flow_tracking_data: FlowTrackingData {
+            ap_tracking: Default::default(),
+            reference_ids: Default::default(),
+        },
+    };
+    let op = Felt252::from(0x480680017fff8000u64);
+    let prog = Program::new(
+        vec![],
+        vec![
+            op.into(),
+            Felt252::ONE.into(),
+            op.into(),
+            Felt252::TWO.into(),
+        ],
+        Some(0),
+        [(0, vec![hint.clone(), hint.clone()]), (2, vec![hint])].into(),
+        Default::default(),
+        Default::default(),
+        vec![],
+        None,
+    )
+    .unwrap();
+    let table: CompiledHints = Rc::new(vec![Box::new(1u8), Box::new(2u8), Box::new(3u8)]);
+    for extend in [true, false] {
+        let mut runner =
+            CairoRunner::new(&prog, LayoutName::plain, None, false, false, false).unwrap();
+        runner.initialize_segments(None);
+        runner
+            .initialize_function_entrypoint(0, vec![], Felt252::ZERO.into())
+            .unwrap();
+        runner.vm.set_ap(2);
+        runner.vm.set_fp(2);
+        let mut processor = Processor {
+            table: table.clone(),
+            seen: vec![],
+            steps: 0,
+            extend,
+        };
+        runner.run_until_pc((0, 4).into(), &mut processor).unwrap();
+        assert_eq!(processor.seen, vec![1, 2, if extend { 4 } else { 3 }]);
+        assert_eq!(processor.steps, 2);
+        assert_eq!(runner.vm.get_current_step(), 2);
+    }
+}
